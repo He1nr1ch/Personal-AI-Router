@@ -477,3 +477,83 @@ func TestReserveCandidate_QueuesOnFastestNodeWhenEverySlotIsTaken(t *testing.T) 
 
 	assert.Equal(t, "fast", chosen)
 }
+
+func slottedSnapshot() schedulerwire.Priority {
+	return schedulerwire.Priority{
+		Nodes: []string{"fast", "mid", "slow"},
+		Ranks: []schedulerwire.NodeRank{
+			{ID: "fast", Weight: 176, Slots: 3, Rank: 0},
+			{ID: "mid", Weight: 55, Slots: 2, Rank: 1},
+			{ID: "slow", Weight: 41, Slots: 3, Rank: 2},
+		},
+	}
+}
+
+// In a burst, the snapshot triggered by the first dispatch arrives before the
+// scheduler has heard of the rest and clears the reservations. The proxy still
+// knows it has three requests running on the fast node, so the fourth must not
+// be sent there as if a slot were free.
+func TestReserveCandidate_KeepsCountingOwnRequestsAfterALaggingSnapshot(t *testing.T) {
+	p := prProxy(t)
+	applySnapshot(p, slottedSnapshot())
+	candidates := reservationCandidates("fast", "mid", "slow")
+	for range 3 {
+		require.Equal(t, "fast", reservedID(p, candidates), "the first three fill the fast node")
+	}
+
+	lagging := slottedSnapshot()
+	lagging.Ranks[0].Pending = 1 // the scheduler has seen only the first dispatch
+	applySnapshot(p, lagging)
+
+	assert.Equal(t, "mid", reservedID(p, candidates),
+		"the fast node is full by this proxy's own count, whatever the snapshot says")
+}
+
+func TestReleaseReservation_FreesTheSlotAfterALaterSnapshot(t *testing.T) {
+	p := prProxy(t)
+	applySnapshot(p, slottedSnapshot())
+	candidates := reservationCandidates("fast", "mid", "slow")
+	held := make([]reservation, 0, 3)
+	for range 3 {
+		_, r := p.reserveCandidate(p.soleFacade(), append([]candidate(nil), candidates...))
+		held = append(held, r)
+	}
+	applySnapshot(p, slottedSnapshot()) // a newer snapshot: the three reservations are now stale
+
+	p.releaseReservation(held[0])
+
+	assert.Equal(t, "fast", reservedID(p, candidates),
+		"a finished request frees its slot even when its reservation predates the snapshot")
+}
+
+func TestMoveReservation_MovesTheInFlightCountToTheNodeThatServedTheRequest(t *testing.T) {
+	p := prProxy(t)
+	applySnapshot(p, slottedSnapshot())
+	candidates := reservationCandidates("fast", "mid", "slow")
+	held := make([]reservation, 0, 3)
+	for range 3 {
+		_, r := p.reserveCandidate(p.soleFacade(), append([]candidate(nil), candidates...))
+		held = append(held, r)
+	}
+
+	p.moveReservation(held[0], "slow") // failover: the fast node refused one request
+
+	assert.Equal(t, "fast", reservedID(p, candidates), "the fast node has a slot free again")
+}
+
+// Without node capacity the stock estimate is untouched: a snapshot is the
+// whole truth and clears what the proxy counted before it.
+func TestReserveCandidate_IgnoresOwnInFlightCountWithoutNodeCapacity(t *testing.T) {
+	p := prProxy(t)
+	plain := schedulerwire.Priority{
+		Nodes: []string{"a", "b"},
+		Ranks: []schedulerwire.NodeRank{{ID: "a", Rank: 0}, {ID: "b", Rank: 1}},
+	}
+	applySnapshot(p, plain)
+	candidates := reservationCandidates("a", "b")
+	require.Equal(t, "a", reservedID(p, candidates))
+
+	applySnapshot(p, plain)
+
+	assert.Equal(t, "a", reservedID(p, candidates), "stock behavior: the snapshot reset the estimate")
+}

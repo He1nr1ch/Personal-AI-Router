@@ -395,6 +395,12 @@ type Proxy struct {
 	priorityWeight       map[string]int
 	prioritySlots        map[string]int
 	priorityReservations map[string]int
+	// priorityInFlight counts the requests this proxy currently has running on
+	// each node. Unlike priorityReservations it is not cleared by a snapshot:
+	// an entry lives exactly as long as its request. It is the floor under a
+	// node's estimated load when node capacity is configured — see
+	// reserveCandidate.
+	priorityInFlight map[string]int
 
 	// appliedPriorityGeneration is the newest snapshot generation applied, so a
 	// redelivered or superseded one cannot clear reservations twice. See
@@ -2268,6 +2274,19 @@ func (p *Proxy) reserveCandidate(f *facade, candidates []candidate) ([]candidate
 	if p.priorityReservations == nil {
 		p.priorityReservations = make(map[string]int)
 	}
+	if p.priorityInFlight == nil {
+		p.priorityInFlight = make(map[string]int)
+	}
+	// A snapshot clears the reservations on the assumption that its pending
+	// counts already include that work. In a burst they do not yet: the
+	// snapshot triggered by the first dispatch arrives before the scheduler has
+	// heard of the second and third, and for a moment the node looks emptier
+	// than this proxy knows it to be. The stock comparison shrugs that off as
+	// one request of skew, but a slot count turns it into a wrong answer — a
+	// full node reads as having a free slot. So with capacity configured, a
+	// node's load is never taken to be less than what this proxy itself has
+	// running there.
+	capacityConfigured := len(p.priorityWeight) > 0 || len(p.prioritySlots) > 0
 
 	// The reserved head is picked by load, not by list position, so the ordering
 	// in resolveCandidates does not reach it: a cooling node would be chosen
@@ -2292,10 +2311,12 @@ func (p *Proxy) reserveCandidate(f *facade, candidates []candidate) ([]candidate
 		if !ok {
 			continue
 		}
+		work := uint64(p.priorityPending[id]) + uint64(p.priorityReservations[id])
+		if capacityConfigured {
+			work = max(work, uint64(p.priorityInFlight[id]))
+		}
 		load := schedulerwire.NodeLoad{
-			Load: uint64(p.priorityPending[id]) +
-				uint64(p.priorityGPUPressure[id]) +
-				uint64(p.priorityReservations[id]),
+			Load:   work + uint64(p.priorityGPUPressure[id]),
 			Weight: p.priorityWeight[id],
 			Slots:  p.prioritySlots[id],
 		}
@@ -2316,6 +2337,7 @@ func (p *Proxy) reserveCandidate(f *facade, candidates []candidate) ([]candidate
 
 	chosen := candidates[bestIndex]
 	p.priorityReservations[chosen.id]++
+	p.priorityInFlight[chosen.id]++
 	if bestIndex > 0 {
 		copy(candidates[1:bestIndex+1], candidates[:bestIndex])
 		candidates[0] = chosen
@@ -2420,6 +2442,7 @@ func (p *Proxy) releaseReservation(r reservation) {
 	}
 	p.priorityMu.Lock()
 	defer p.priorityMu.Unlock()
+	p.endInFlightLocked(r.nodeID)
 	if r.generation != p.appliedPriorityGeneration {
 		return
 	}
@@ -2430,6 +2453,18 @@ func (p *Proxy) releaseReservation(r reservation) {
 		return
 	}
 	p.priorityReservations[r.nodeID]--
+}
+
+// endInFlightLocked drops one of this proxy's running requests from a node's
+// in-flight count. Unlike the reservation it does not depend on the snapshot
+// generation: the request has left that node whatever the scheduler has seen.
+// Caller holds priorityMu.
+func (p *Proxy) endInFlightLocked(nodeID string) {
+	if p.priorityInFlight[nodeID] <= 1 {
+		delete(p.priorityInFlight, nodeID)
+		return
+	}
+	p.priorityInFlight[nodeID]--
 }
 
 // moveReservation transfers a reservation to the node failover actually landed
@@ -2457,6 +2492,11 @@ func (p *Proxy) moveReservation(r reservation, nodeID string) reservation {
 		p.priorityReservations = make(map[string]int)
 	}
 	p.priorityReservations[nodeID]++
+	p.endInFlightLocked(r.nodeID)
+	if p.priorityInFlight == nil {
+		p.priorityInFlight = make(map[string]int)
+	}
+	p.priorityInFlight[nodeID]++
 	return reservation{
 		nodeID:     nodeID,
 		generation: p.appliedPriorityGeneration,

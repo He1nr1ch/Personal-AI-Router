@@ -619,6 +619,14 @@ capacity file), the candidate is chosen by the comparison in the scheduler's
 spec §7.2.1 with that sum as the load: a node with a free slot first, then the
 lowest `(load + 1) / weight`. Absent both, that is the lowest load.
 
+With weights or slots present, `pending + reservations` is also never taken to
+be less than the number of requests this process itself has running on the
+node. A snapshot clears the reservations on the assumption that its `pending`
+already includes that work; in a burst it does not yet, and without this floor
+a full node would briefly read as having a free slot. The in-flight count is
+taken with the reservation, follows it on failover, and is dropped when the
+request ends, whatever snapshot has arrived in between.
+
 - **Taken** when a candidate is chosen, unless an eligible manual pin applies,
   and re-taken through the same path on each retry round (§5.1).
 - **Moved** to the node an attempt actually targets, because the node that
