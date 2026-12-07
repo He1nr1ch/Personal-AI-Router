@@ -393,6 +393,7 @@ type Proxy struct {
 	priorityPending      map[string]int
 	priorityGPUPressure  map[string]int
 	priorityWeight       map[string]int
+	prioritySlots        map[string]int
 	priorityReservations map[string]int
 
 	// appliedPriorityGeneration is the newest snapshot generation applied, so a
@@ -2279,29 +2280,31 @@ func (p *Proxy) reserveCandidate(f *facade, candidates []candidate) ([]candidate
 	// cooling there is nothing to prefer, and leaving the round unreserved would be
 	// worse than dispatching to one of them.
 	//
-	// "Least loaded" means the lowest estimated time to finish one more request:
-	// (load + 1) / weight. With no weights configured every weight counts as one
-	// and this is the plain load comparison. p.priority is walked in scheduler
-	// order, so keeping the first of two equal costs is the scheduler-order
-	// tie-break.
+	// "Least loaded" is schedulerwire.CompareCost: a node with a free slot
+	// first, then the shortest estimated time to finish. With no weights or
+	// slots configured that is the plain load comparison. p.priority is walked
+	// in scheduler order, so keeping the first of two equal costs is the
+	// scheduler-order tie-break.
 	bestIndex, coolIndex := -1, -1
-	var bestLoad, coolLoad uint64
-	var bestWeight, coolWeight int
+	var bestLoad, coolLoad schedulerwire.NodeLoad
 	for _, id := range p.priority {
 		index, ok := candidateIndex[id]
 		if !ok {
 			continue
 		}
-		load := uint64(p.priorityPending[id]) +
-			uint64(p.priorityGPUPressure[id]) +
-			uint64(p.priorityReservations[id])
-		weight := p.priorityWeight[id]
+		load := schedulerwire.NodeLoad{
+			Load: uint64(p.priorityPending[id]) +
+				uint64(p.priorityGPUPressure[id]) +
+				uint64(p.priorityReservations[id]),
+			Weight: p.priorityWeight[id],
+			Slots:  p.prioritySlots[id],
+		}
 		if cooling[id] {
-			if coolIndex < 0 || schedulerwire.CompareCost(load, weight, coolLoad, coolWeight) < 0 {
-				coolIndex, coolLoad, coolWeight = index, load, weight
+			if coolIndex < 0 || schedulerwire.CompareCost(load, coolLoad) < 0 {
+				coolIndex, coolLoad = index, load
 			}
-		} else if bestIndex < 0 || schedulerwire.CompareCost(load, weight, bestLoad, bestWeight) < 0 {
-			bestIndex, bestLoad, bestWeight = index, load, weight
+		} else if bestIndex < 0 || schedulerwire.CompareCost(load, bestLoad) < 0 {
+			bestIndex, bestLoad = index, load
 		}
 	}
 	if bestIndex < 0 {
@@ -2720,6 +2723,7 @@ func (p *Proxy) setPriorityLocked(priority schedulerwire.Priority) int {
 	pending := make(map[string]int, len(priority.Ranks))
 	gpuPressure := make(map[string]int, len(priority.Ranks))
 	weight := make(map[string]int, len(priority.Ranks))
+	slots := make(map[string]int, len(priority.Ranks))
 	for _, rank := range priority.Ranks {
 		if rank.ID == "" {
 			continue
@@ -2736,6 +2740,9 @@ func (p *Proxy) setPriorityLocked(priority schedulerwire.Priority) int {
 		gpuPressure[rank.ID] = rank.GPUPressure
 		if rank.Weight > 0 {
 			weight[rank.ID] = min(rank.Weight, schedulerwire.MaxNodeWeight)
+		}
+		if rank.Slots > 0 {
+			slots[rank.ID] = min(rank.Slots, schedulerwire.MaxNodeSlots)
 		}
 	}
 
@@ -2755,6 +2762,7 @@ func (p *Proxy) setPriorityLocked(priority schedulerwire.Priority) int {
 	p.priorityPending = pending
 	p.priorityGPUPressure = gpuPressure
 	p.priorityWeight = weight
+	p.prioritySlots = slots
 	p.priorityReservations = make(map[string]int)
 	return len(cleaned)
 }

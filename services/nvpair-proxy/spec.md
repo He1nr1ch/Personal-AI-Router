@@ -614,9 +614,10 @@ pin on a node that has left both overlays is cleared with
 A reservation is one in-flight dispatch this process has made since the last
 scheduler snapshot. Estimated load for a node is
 `pending + gpuPressure + reservations`, the first two from the scheduler.
-When the ranks carry a `weight` (the scheduler's optional node weights), the
-candidate with the lowest `(pending + gpuPressure + reservations + 1) / weight`
-is chosen instead; an absent weight counts as 1, which is the plain sum.
+When the ranks carry a `weight` or `slots` (the scheduler's optional node
+capacity file), the candidate is chosen by the comparison in the scheduler's
+spec §7.2.1 with that sum as the load: a node with a free slot first, then the
+lowest `(load + 1) / weight`. Absent both, that is the lowest load.
 
 - **Taken** when a candidate is chosen, unless an eligible manual pin applies,
   and re-taken through the same path on each retry round (§5.1).

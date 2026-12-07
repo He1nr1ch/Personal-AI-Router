@@ -49,11 +49,12 @@ type Manager struct {
 	emitted   map[string]engineState
 
 	// weightsPath is the optional node weights file; empty disables it.
-	// weights is its last good content, keyed by hostUuid, and weightsStamp the
-	// file version that content came from. lastBusy is when each node last had
+	// weights and slots are its last good content, keyed by hostUuid, and
+	// weightsStamp the file version that content came from. lastBusy is when each node last had
 	// pending work, used to attribute GPU pressure to that work. See weights.go.
 	weightsPath  string
 	weights      map[string]int
+	slots        map[string]int
 	weightsStamp weightsStamp
 	lastBusy     map[string]time.Time
 

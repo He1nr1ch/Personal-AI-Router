@@ -5,14 +5,19 @@
 // scheduler rankings through the broker to the inference proxies.
 package schedulerwire
 
-import "slices"
+import (
+	"cmp"
+	"slices"
+)
 
 const (
 	MethodTelemetry = "scheduler:telemetry"
 	MaxGPUPressure  = 3
 	// MaxNodeWeight bounds a node's configured speed weight so the
-	// cross-multiplied comparison in CompareCost cannot overflow.
+	// cross-multiplied comparisons in CompareCost cannot overflow.
 	MaxNodeWeight = 1_000_000
+	// MaxNodeSlots bounds a node's configured slot count for the same reason.
+	MaxNodeSlots = 1_024
 )
 
 // NodeRank is one node's position in a node-wide workload and GPU-pressure
@@ -30,27 +35,61 @@ type NodeRank struct {
 	// weighted node against an unweighted one. Omitted when zero, which keeps
 	// the payload identical to the unweighted one for older peers.
 	Weight int `json:"weight,omitempty"`
+	// Slots is how many requests the node's engine runs at the same time; a
+	// request beyond that waits in the engine's queue. Zero means "not
+	// configured". As with Weight, the scheduler either leaves every node at
+	// zero or gives every node a positive count. Omitted when zero.
+	Slots int `json:"slots,omitempty"`
 }
 
-// CompareCost orders two nodes by the estimated time a new request would take
-// to finish on each: (load + 1) / weight, where load is the work already
-// counted against the node. It returns a negative number when a is the cheaper
-// node, positive when b is, and zero on a tie.
+// NodeLoad is what CompareCost needs to know about one node: the work already
+// counted against it and its configured capacity.
+type NodeLoad struct {
+	Load   uint64
+	Weight int
+	Slots  int
+}
+
+// hasFreeSlot reports whether one more request would start at once instead of
+// waiting. A node with no configured slot count never reports a free slot.
+func (n NodeLoad) hasFreeSlot() bool {
+	return n.Slots > 0 && n.Load < clampSlots(n.Slots)
+}
+
+// CompareCost orders two nodes for one new request. It returns a negative
+// number when a is the better node, positive when b is, and zero on a tie.
 //
-// A weight of zero or less counts as one, so with no weights configured the
-// result is exactly a comparison of the two loads. The division is done by
-// cross-multiplication to stay in integers; weights are clamped to
-// MaxNodeWeight so the products cannot overflow.
-func CompareCost(loadA uint64, weightA int, loadB uint64, weightB int) int {
-	left := (loadA + 1) * clampWeight(weightB)
-	right := (loadB + 1) * clampWeight(weightA)
+//  1. A node with a free slot beats a node whose slots are all taken, however
+//     fast the full node is. A request never waits in one node's queue while
+//     another node could start it now, which is what keeps every GPU busy
+//     under sustained load.
+//  2. Between two nodes with a free slot, the faster slot wins: the lower
+//     slots / weight, the time one request takes when the node is full.
+//  3. Between two full nodes, the shorter estimated wait wins: the lower
+//     (load + 1) / weight.
+//
+// A weight of zero or less counts as one. With no weights and no slots
+// configured only rule 3 applies and reduces to a comparison of the two loads,
+// which is the unweighted behavior. The divisions are done by
+// cross-multiplication to stay in integers; weights and slots are clamped so
+// the products cannot overflow.
+func CompareCost(a, b NodeLoad) int {
+	aFree, bFree := a.hasFreeSlot(), b.hasFreeSlot()
 	switch {
-	case left < right:
+	case aFree && !bFree:
 		return -1
-	case left > right:
+	case bFree && !aFree:
 		return 1
+	case aFree && bFree:
+		return cmp.Compare(
+			clampSlots(a.Slots)*clampWeight(b.Weight),
+			clampSlots(b.Slots)*clampWeight(a.Weight),
+		)
 	default:
-		return 0
+		return cmp.Compare(
+			(a.Load+1)*clampWeight(b.Weight),
+			(b.Load+1)*clampWeight(a.Weight),
+		)
 	}
 }
 
@@ -62,6 +101,17 @@ func clampWeight(weight int) uint64 {
 		return MaxNodeWeight
 	default:
 		return uint64(weight)
+	}
+}
+
+func clampSlots(slots int) uint64 {
+	switch {
+	case slots <= 0:
+		return 0
+	case slots > MaxNodeSlots:
+		return MaxNodeSlots
+	default:
+		return uint64(slots)
 	}
 }
 

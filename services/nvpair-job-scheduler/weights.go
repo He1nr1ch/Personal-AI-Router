@@ -24,15 +24,30 @@ const nodeWeightsFileName = "node-weights.json"
 // nothing about load from outside PAIR.
 const ownWorkPressureGrace = gpuTelemetryFreshness
 
-// nodeWeightsFile is the on-disk shape:
+// nodeWeightsFile is the on-disk shape. Both maps are optional and keyed by
+// hostUuid:
 //
-//	{"weights": {"<hostUuid>": 176, "<hostUuid>": 55}}
+//	{
+//	  "weights": {"<hostUuid>": 176, "<hostUuid>": 55},
+//	  "slots":   {"<hostUuid>": 3,   "<hostUuid>": 2}
+//	}
 //
 // A weight is the node's relative speed — the work it completes per unit of
 // time when busy. Any unit works as long as every node uses the same one;
 // tokens per second with all parallel slots full is the natural choice.
+//
+// A slot count is how many requests the node's engine runs at the same time
+// (Ollama's OLLAMA_NUM_PARALLEL, for example). A request beyond that waits in
+// the engine's queue.
 type nodeWeightsFile struct {
 	Weights map[string]int `json:"weights"`
+	Slots   map[string]int `json:"slots"`
+}
+
+// nodeCapacity is the validated content of the file.
+type nodeCapacity struct {
+	weights map[string]int
+	slots   map[string]int
 }
 
 // weightsStamp identifies one version of the file, so an unchanged file is not
@@ -71,7 +86,7 @@ func (m *Manager) reloadWeights() bool {
 		return false
 	}
 
-	var weights map[string]int
+	var capacity nodeCapacity
 	if stamp.exists {
 		data, err := os.ReadFile(path)
 		if err != nil {
@@ -86,39 +101,47 @@ func (m *Manager) reloadWeights() bool {
 			m.mu.Unlock()
 			return false
 		}
-		weights = parsed
+		capacity = parsed
 	}
 
 	m.mu.Lock()
 	m.weightsStamp = stamp
-	m.weights = weights
+	m.weights = capacity.weights
+	m.slots = capacity.slots
 	m.mu.Unlock()
-	slog.Info("node weights loaded", "path", path, "nodes", len(weights))
+	slog.Info("node weights loaded", "path", path,
+		"weights", len(capacity.weights), "slots", len(capacity.slots))
 	return true
 }
 
 // parseNodeWeights decodes the weights file. Entries that are not a positive
-// number are dropped rather than failing the whole file; weights above the
-// wire maximum are clamped to it.
-func parseNodeWeights(data []byte) (map[string]int, error) {
+// number are dropped rather than failing the whole file; values above the wire
+// maximum are clamped to it.
+func parseNodeWeights(data []byte) (nodeCapacity, error) {
 	var file nodeWeightsFile
 	if err := json.Unmarshal(data, &file); err != nil {
-		return nil, err
+		return nodeCapacity{}, err
 	}
-	weights := make(map[string]int, len(file.Weights))
-	for id, weight := range file.Weights {
-		if id == "" || weight <= 0 {
-			slog.Warn("node weight ignored", "node", id, "weight", weight)
+	return nodeCapacity{
+		weights: positiveEntries("weight", file.Weights, schedulerwire.MaxNodeWeight),
+		slots:   positiveEntries("slots", file.Slots, schedulerwire.MaxNodeSlots),
+	}, nil
+}
+
+func positiveEntries(kind string, entries map[string]int, maximum int) map[string]int {
+	out := make(map[string]int, len(entries))
+	for id, value := range entries {
+		if id == "" || value <= 0 {
+			slog.Warn("node capacity entry ignored", "kind", kind, "node", id, "value", value)
 			continue
 		}
-		weights[id] = min(weight, schedulerwire.MaxNodeWeight)
+		out[id] = min(value, maximum)
 	}
-	return weights, nil
+	return out
 }
 
 // discoveredWeightFloor returns the lowest weight configured for a discovered
-// node, or zero when none of them has one. Zero means the ranking is
-// unweighted. Otherwise a discovered node missing from the file is ranked at
+// node, or zero when none of them has one. Otherwise a discovered node missing from the file is ranked at
 // this floor: an unknown node is assumed to be as slow as the slowest known
 // one, never faster. Caller holds m.mu.
 func (m *Manager) discoveredWeightFloor() int {
@@ -129,4 +152,17 @@ func (m *Manager) discoveredWeightFloor() int {
 		}
 	}
 	return floor
+}
+
+// discoveredSlotsConfigured reports whether any discovered node has a slot
+// count. When one does, a discovered node missing from the file is ranked with
+// a single slot: an unknown node is assumed to run one request at a time.
+// Caller holds m.mu.
+func (m *Manager) discoveredSlotsConfigured() bool {
+	for id := range m.nodes {
+		if m.slots[id] > 0 {
+			return true
+		}
+	}
+	return false
 }

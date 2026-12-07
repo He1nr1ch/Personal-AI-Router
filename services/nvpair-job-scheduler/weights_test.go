@@ -227,17 +227,19 @@ func TestReloadWeights_DoesNothingWithoutAPath(t *testing.T) {
 }
 
 func TestParseNodeWeights_DropsEntriesThatAreNotPositive(t *testing.T) {
-	weights, err := parseNodeWeights([]byte(`{"weights":{"good":55,"zero":0,"negative":-3}}`))
+	capacity, err := parseNodeWeights([]byte(`{"weights":{"good":55,"zero":0,"negative":-3},"slots":{"good":2,"zero":0}}`))
 
 	require.NoError(t, err)
-	assert.Equal(t, map[string]int{"good": 55}, weights)
+	assert.Equal(t, map[string]int{"good": 55}, capacity.weights)
+	assert.Equal(t, map[string]int{"good": 2}, capacity.slots)
 }
 
-func TestParseNodeWeights_ClampsWeightsAboveTheWireMaximum(t *testing.T) {
-	weights, err := parseNodeWeights([]byte(`{"weights":{"huge":2000000000}}`))
+func TestParseNodeWeights_ClampsValuesAboveTheWireMaximum(t *testing.T) {
+	capacity, err := parseNodeWeights([]byte(`{"weights":{"huge":2000000000},"slots":{"huge":5000}}`))
 
 	require.NoError(t, err)
-	assert.Equal(t, map[string]int{"huge": 1_000_000}, weights)
+	assert.Equal(t, map[string]int{"huge": 1_000_000}, capacity.weights)
+	assert.Equal(t, map[string]int{"huge": 1_024}, capacity.slots)
 }
 
 // A weights change alone must reach the proxies, or an edited file would not
@@ -256,4 +258,79 @@ func TestRecomputeAll_EmitsWhenOnlyTheWeightsChange(t *testing.T) {
 	priorities := rw.priorities(t, "ollama")
 	require.Len(t, priorities, emittedBefore+1, "a weights change should emit one new snapshot")
 	assertStrs(t, priorities[len(priorities)-1].Nodes, []string{"b", "a"})
+}
+
+func slotsOf(ranks []NodeRank, id string) int {
+	for _, rank := range ranks {
+		if rank.ID == id {
+			return rank.Slots
+		}
+	}
+	return -1
+}
+
+func TestRank_LeavesSlotsUnsetWhenNoneAreConfigured(t *testing.T) {
+	m := mgrWith(nopRW{}, []string{"a", "b"})
+	m.weights = map[string]int{"a": 176, "b": 55}
+
+	_, ranks := m.rank()
+
+	assert.Zero(t, slotsOf(ranks, "a"), "ranks %v", ranks)
+	assert.Zero(t, slotsOf(ranks, "b"), "ranks %v", ranks)
+}
+
+// A node missing from the slots map is assumed to run one request at a time.
+func TestRank_GivesUnlistedNodeOneSlot(t *testing.T) {
+	m := mgrWith(nopRW{}, []string{"listed", "unlisted"})
+	m.slots = map[string]int{"listed": 3}
+
+	_, ranks := m.rank()
+
+	assert.Equal(t, 3, slotsOf(ranks, "listed"), "ranks %v", ranks)
+	assert.Equal(t, 1, slotsOf(ranks, "unlisted"), "ranks %v", ranks)
+}
+
+// Three requests fill the fast node's three slots. The next request starts at
+// once on a slower node instead of waiting in the fast node's queue, even
+// though the fast node would still finish it sooner.
+func TestRank_PutsNodeWithFreeSlotAheadOfFasterFullNode(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	m := mgrWith(nopRW{}, []string{"fast", "mid", "slow"},
+		wl("1", "ollama", "running", "x", "fast"),
+		wl("2", "ollama", "running", "x", "fast"),
+		wl("3", "ollama", "running", "x", "fast"),
+	)
+	m.weights = map[string]int{"fast": 176, "mid": 55, "slow": 41}
+	m.slots = map[string]int{"fast": 3, "mid": 2, "slow": 3}
+	reportUtilization(m, now, 0, "fast", "mid", "slow")
+
+	order, _ := m.rankAt(now)
+
+	assertStrs(t, order, []string{"mid", "slow", "fast"})
+}
+
+// With a slot count and no weights, GPU pressure from a node's own request
+// must still not take up one of its slots.
+func TestRank_ReportsNoGPUPressureForSlottedNodeWithPendingWork(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	m := mgrWith(nopRW{}, []string{"busy"},
+		wl("1", "ollama", "running", "x", "busy"),
+	)
+	m.slots = map[string]int{"busy": 3}
+	reportUtilization(m, now, 100, "busy")
+
+	_, ranks := m.rankAt(now)
+
+	assert.Equal(t, 0, pressureOf(ranks, "busy"), "ranks %v", ranks)
+}
+
+func TestReloadWeights_LoadsSlotsFromFile(t *testing.T) {
+	m := mgrWith(nopRW{}, []string{"a", "b"})
+	m.SetWeightsPath(writeWeights(t, t.TempDir(), `{"weights":{"a":176,"b":55},"slots":{"a":3,"b":2}}`))
+
+	m.reloadWeights()
+
+	_, ranks := m.rank()
+	assert.Equal(t, 3, slotsOf(ranks, "a"), "ranks %v", ranks)
+	assert.Equal(t, 2, slotsOf(ranks, "b"), "ranks %v", ranks)
 }

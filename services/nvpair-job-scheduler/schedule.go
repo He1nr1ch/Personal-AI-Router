@@ -84,13 +84,14 @@ func (m *Manager) rank() ([]string, []NodeRank) {
 // Pending includes queued+running workloads from every engine scheduledOn a
 // discovered node.
 //
-// Without node weights, nodes sort by pending+pressure, then pressure, then
-// stable id. With weights (see weights.go) they sort by the estimated time a
-// new request would take to finish, (pending + pressure + 1) / weight, and GPU
-// pressure on a node that has, or just had, pending work is attributed to that
-// work and reported as zero. Counting it would charge a busy node twice, and
-// dividing by the weight would make that double charge far heavier on a slow
-// node than on a fast one.
+// Without node weights or slots, nodes sort by pending+pressure, then
+// pressure, then stable id. With either (see weights.go) they sort by
+// schedulerwire.CompareCost — a node with a free slot first, then the shortest
+// estimated time to finish — and GPU pressure on a node that has, or just had,
+// pending work is attributed to that work and reported as zero. Counting it
+// would charge a busy node twice: it would take a slot the node does not use,
+// and after the division by weight it would weigh far more on a slow node
+// than on a fast one.
 func (m *Manager) rankAt(now time.Time) ([]string, []NodeRank) {
 	m.mu.Lock()
 	pending := make(map[string]int, len(m.nodes))
@@ -114,6 +115,7 @@ func (m *Manager) rankAt(now time.Time) ([]string, []NodeRank) {
 		}
 	}
 	floor := m.discoveredWeightFloor()
+	slotted := m.discoveredSlotsConfigured()
 	ranks := make([]NodeRank, 0, len(m.nodes))
 	for id := range m.nodes {
 		state, ok := m.telemetry[id]
@@ -130,6 +132,11 @@ func (m *Manager) rankAt(now time.Time) ([]string, []NodeRank) {
 			if rank.Weight <= 0 {
 				rank.Weight = floor
 			}
+		}
+		if slotted {
+			rank.Slots = max(m.slots[id], 1)
+		}
+		if floor > 0 || slotted {
 			if busy, seen := m.lastBusy[id]; seen && now.Sub(busy) <= ownWorkPressureGrace {
 				rank.GPUPressure = 0
 			}
@@ -140,10 +147,7 @@ func (m *Manager) rankAt(now time.Time) ([]string, []NodeRank) {
 
 	slices.SortFunc(ranks, func(a, b NodeRank) int {
 		return cmp.Or(
-			schedulerwire.CompareCost(
-				uint64(a.Pending+a.GPUPressure), a.Weight,
-				uint64(b.Pending+b.GPUPressure), b.Weight,
-			),
+			schedulerwire.CompareCost(nodeLoad(a), nodeLoad(b)),
 			cmp.Compare(a.GPUPressure, b.GPUPressure),
 			cmp.Compare(a.ID, b.ID),
 		)
@@ -156,8 +160,17 @@ func (m *Manager) rankAt(now time.Time) ([]string, []NodeRank) {
 	return order, ranks
 }
 
+// nodeLoad is a rank's input to schedulerwire.CompareCost.
+func nodeLoad(rank NodeRank) schedulerwire.NodeLoad {
+	return schedulerwire.NodeLoad{
+		Load:   uint64(rank.Pending + rank.GPUPressure),
+		Weight: rank.Weight,
+		Slots:  rank.Slots,
+	}
+}
+
 // emitIfChanged publishes a shared ranking through one engine output only when
-// its order, pending counts, pressure, or weights differ from the last emission (or when
+// its order, pending counts, pressure, weights, or slots differ from the last emission (or when
 // forced).
 // The notify happens outside the state lock so a slow write never stalls
 // ingestion.

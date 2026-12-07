@@ -435,3 +435,45 @@ func TestReserveCandidate_KeepsSchedulerOrderWhenWeightedCostsTie(t *testing.T) 
 
 	assert.Equal(t, "b", chosen, "equal costs fall back to the scheduler's order")
 }
+
+// With slot counts a request never waits on a full node while another node
+// could start it at once. A burst of eight against 3, 2 and 3 slots fills
+// every slot: the fast node first, then the middle one, then the slow one.
+func TestReserveCandidate_FillsEveryFreeSlotBeforeQueueing(t *testing.T) {
+	p := prProxy(t)
+	applySnapshot(p, schedulerwire.Priority{
+		Nodes: []string{"fast", "mid", "slow"},
+		Ranks: []schedulerwire.NodeRank{
+			{ID: "fast", Weight: 176, Slots: 3, Rank: 0},
+			{ID: "mid", Weight: 55, Slots: 2, Rank: 1},
+			{ID: "slow", Weight: 41, Slots: 3, Rank: 2},
+		},
+	})
+	candidates := reservationCandidates("fast", "mid", "slow")
+
+	chosen := make([]string, 0, 8)
+	for range 8 {
+		chosen = append(chosen, reservedID(p, candidates))
+	}
+
+	assert.Equal(t, []string{"fast", "fast", "fast", "mid", "mid", "slow", "slow", "slow"}, chosen)
+}
+
+// Once every slot is taken the request goes where it is estimated to finish
+// soonest: a fourth on the fast node (4/176) rather than a third on the middle
+// one (3/55) or a fourth on the slow one (4/41).
+func TestReserveCandidate_QueuesOnFastestNodeWhenEverySlotIsTaken(t *testing.T) {
+	p := prProxy(t)
+	applySnapshot(p, schedulerwire.Priority{
+		Nodes: []string{"fast", "mid", "slow"},
+		Ranks: []schedulerwire.NodeRank{
+			{ID: "fast", Pending: 3, Weight: 176, Slots: 3, Rank: 0},
+			{ID: "mid", Pending: 2, Weight: 55, Slots: 2, Rank: 1},
+			{ID: "slow", Pending: 3, Weight: 41, Slots: 3, Rank: 2},
+		},
+	})
+
+	chosen := reservedID(p, reservationCandidates("fast", "mid", "slow"))
+
+	assert.Equal(t, "fast", chosen)
+}

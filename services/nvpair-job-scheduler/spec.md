@@ -97,14 +97,15 @@ capacity, model locality, latency, and affinity can grow later behind the same
   `pending + gpuPressure`, then lower pressure, then `hostUuid`. A fixed final key
   makes equal-load nodes deterministic; nodes with no telemetry all receive the
   same neutral pressure and collapse to UUID order.
-- **Node weights (decided — optional file, estimated time to finish).** Queue
-  depth alone treats every node as equally fast, so a slow node is handed as
-  much work as a fast one. An optional `node-weights.json` in the PAIR
-  configuration directory gives each `hostUuid` a relative speed (§7.2.1). When
-  at least one discovered node has a weight, ranking and proxy selection
-  minimize `(load + 1) / weight` instead of `load`. Without the file, behavior
-  and the wire payload are exactly the unweighted ones. The file is read by the
-  node where requests arrive; peers need no copy.
+- **Node weights and slots (decided — optional file).** Queue depth alone
+  treats every node as equally fast and equally wide, so a slow node is handed
+  as much work as a fast one and a request can wait in one node's queue while
+  another node sits idle. An optional `node-weights.json` in the PAIR
+  configuration directory gives each `hostUuid` a relative speed and a slot
+  count (§7.2.1). With it, ranking and proxy selection prefer a node with a
+  free slot and otherwise minimize `(load + 1) / weight`. Without the file,
+  behavior and the wire payload are exactly the stock ones. The file is read by
+  the node where requests arrive; peers need no copy.
 - **Manual pin precedence (decided — manual pin wins).** A user `node/select` pin
   overrides the list; the list governs only auto routing (§7.3).
 - **`node/set-priority` proxy semantics (decided — GPU-aware reservations).**
@@ -291,43 +292,65 @@ Let `D` = current discovered-node `hostUuid`s:
    `gpuPressure[id]`, then `id`.
 4. **Publish** the shared snapshot through
    `schedule:priority {engine, nodes, ranks}` for each supported engine. Emit only
-   when its order, pending counts, pressure, or weights differ from the last emission (a
+   when its order, pending counts, pressure, weights, or slots differ from the last emission (a
    forced tick re-emits). Delivery, liveness, and restart-resync are the Broker's
    (§7.4).
 
-#### 7.2.1 Node weights
+#### 7.2.1 Node weights and slots
 
-`<config dir>/node-weights.json` is optional:
+`<config dir>/node-weights.json` is optional, and so is each of its two maps:
 
 ```json
-{ "weights": { "<hostUuid>": 176, "<hostUuid>": 55, "<hostUuid>": 41 } }
+{
+  "weights": { "<hostUuid>": 176, "<hostUuid>": 55, "<hostUuid>": 41 },
+  "slots":   { "<hostUuid>": 3,   "<hostUuid>": 2,  "<hostUuid>": 3 }
+}
 ```
 
-A weight is the node's relative speed: the work it completes per unit of time
-when busy. Any unit works if every node uses the same one; tokens per second
-with all of the engine's parallel slots full is the natural choice. Entries
-that are not a positive integer are dropped, and values above 1,000,000 are
-clamped. The file is checked on every recompute and re-read when its size or
-modification time changes, so an edit applies without a restart. A malformed
-file keeps the last good weights; a removed file returns to unweighted ranking.
+A **weight** is the node's relative speed: the work it completes per unit of
+time when busy. Any unit works if every node uses the same one; tokens per
+second with all of the engine's parallel slots full is the natural choice. A
+**slot count** is how many requests the node's engine runs at the same time
+(Ollama's `OLLAMA_NUM_PARALLEL`, for example); a request beyond that waits in
+the engine's queue.
 
-Weighting is on when at least one discovered node has a weight. Then:
+Entries that are not a positive integer are dropped. Weights above 1,000,000
+and slot counts above 1,024 are clamped. The file is checked on every recompute
+and re-read when its size or modification time changes, so an edit applies
+without a restart. A malformed file keeps the last good content; a removed
+file returns to the stock ranking.
 
-- every rank carries `weight`; a discovered node missing from the file gets the
-  lowest weight configured for a discovered node (assumed slow, never fast);
-- step 3 sorts ascending by `(pending[id] + gpuPressure[id] + 1) / weight[id]`,
-  then `gpuPressure[id]`, then `id`;
-- `gpuPressure` is reported as 0 for a node that has pending work now or had it
-  within the last 10 s. That utilization is PAIR's own request, already counted
-  in `pending`; adding it again would charge the node twice, and after the
-  division the double charge would fall hardest on slow nodes. Pressure with no
-  recent pending work is load from outside PAIR and still counts.
+Each map is in effect when at least one discovered node appears in it. Then
+every rank carries the field, and a discovered node missing from the map gets
+the cautious default: the lowest weight configured for a discovered node, or
+one slot.
 
-Weighting is off otherwise: `weight` is omitted and steps 1–4 apply unchanged.
+With either map in effect, step 3 compares two nodes, with
+`load = pending + gpuPressure`, as follows:
 
-The model is deliberately one number per node. It is accurate when nodes are
-saturated and overstates a node whose throughput grows with concurrency when
-that node is nearly idle.
+1. a node with a free slot (`slots > 0` and `load < slots`) comes before a node
+   without one, however fast the full node is;
+2. between two nodes with a free slot, lower `slots / weight` first (the time
+   one request takes when the node is full);
+3. between two nodes without one, lower `(load + 1) / weight` first;
+4. then `gpuPressure`, then `id`.
+
+An absent weight counts as 1, and a node with no slot count never has a free
+slot, so with weights alone only rule 3 applies.
+
+Rule 1 keeps every engine busy under sustained load, which maximizes total
+throughput. Its price is latency for the request that lands on a slow node: it
+may finish later there than it would have after waiting on a fast one.
+
+Also with either map in effect, `gpuPressure` is reported as 0 for a node that
+has pending work now or had it within the last 10 s. That utilization is PAIR's
+own request, already counted in `pending`; adding it again would take a slot
+the node is not using and, after the division, would weigh hardest on slow
+nodes. Pressure with no recent pending work is load from outside PAIR and still
+counts.
+
+With neither map in effect, `weight` and `slots` are omitted and steps 1–4
+apply unchanged.
 
 `scheduledOn` (not `originatedFrom`) is the key: we care where work runs, not where
 it came from. Engine remains part of workload identity and selects the downstream
@@ -339,8 +362,9 @@ signal.
 ### 7.3 Selection-state (proxy side, for reference)
 
 Effective target: `manual pin (node/select)` → else
-lowest `(pending + gpuPressure + local reservations + 1) / weight` within the
-priority list (`weight` counts as 1 when absent, which is the plain sum) → else
+best candidate in the priority list by the §7.2.1 comparison, with
+`load = pending + gpuPressure + local reservations` (the lowest load when no
+weights or slots are configured) → else
 `default auto`. A snapshot delivered while a pin is active is stored but doesn't
 move traffic; clearing the pin activates the most-recent snapshot.
 `node/selection-changed` fires only for the active target.
