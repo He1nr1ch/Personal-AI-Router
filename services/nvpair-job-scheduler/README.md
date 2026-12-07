@@ -60,6 +60,19 @@ Nodes are sorted by `pending + gpuPressure`, then lower GPU pressure, then
 stable node ID. Pending counts include **all** engines together, so work through
 one facade affects every other facade's ordering.
 
+An optional `node-weights.json` in the PAIR configuration directory makes the
+ranking speed-aware. It maps each node's `hostUuid` to a relative speed, for
+example tokens per second with all parallel slots full:
+
+```json
+{ "weights": { "<hostUuid>": 176, "<hostUuid>": 55, "<hostUuid>": 41 } }
+```
+
+With it, nodes are sorted by `(pending + gpuPressure + 1) / weight`, the
+estimated time a new request would take to finish, and each rank carries its
+`weight` so the proxies apply the same rule. Edits apply without a restart.
+Without the file nothing changes. See `spec.md` §7.2.1.
+
 Rankings are recomputed when the node set, catalog, or effective pressure
 changes, and reconciled on the interval timer. A ranking is only emitted when
 the order, pending counts, or pressure actually changed.

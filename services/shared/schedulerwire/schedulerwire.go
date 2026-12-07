@@ -10,6 +10,9 @@ import "slices"
 const (
 	MethodTelemetry = "scheduler:telemetry"
 	MaxGPUPressure  = 3
+	// MaxNodeWeight bounds a node's configured speed weight so the
+	// cross-multiplied comparison in CompareCost cannot overflow.
+	MaxNodeWeight = 1_000_000
 )
 
 // NodeRank is one node's position in a node-wide workload and GPU-pressure
@@ -19,6 +22,47 @@ type NodeRank struct {
 	Pending     int    `json:"pending"`
 	GPUPressure int    `json:"gpuPressure"`
 	Rank        int    `json:"rank"`
+	// Weight is the node's relative speed: the work it completes per unit of
+	// time when busy, in any unit as long as every node uses the same one
+	// (tokens per second with all parallel slots full is the natural choice).
+	// Zero means "not configured". The scheduler either leaves every node at
+	// zero or gives every node a positive weight, so consumers never compare a
+	// weighted node against an unweighted one. Omitted when zero, which keeps
+	// the payload identical to the unweighted one for older peers.
+	Weight int `json:"weight,omitempty"`
+}
+
+// CompareCost orders two nodes by the estimated time a new request would take
+// to finish on each: (load + 1) / weight, where load is the work already
+// counted against the node. It returns a negative number when a is the cheaper
+// node, positive when b is, and zero on a tie.
+//
+// A weight of zero or less counts as one, so with no weights configured the
+// result is exactly a comparison of the two loads. The division is done by
+// cross-multiplication to stay in integers; weights are clamped to
+// MaxNodeWeight so the products cannot overflow.
+func CompareCost(loadA uint64, weightA int, loadB uint64, weightB int) int {
+	left := (loadA + 1) * clampWeight(weightB)
+	right := (loadB + 1) * clampWeight(weightA)
+	switch {
+	case left < right:
+		return -1
+	case left > right:
+		return 1
+	default:
+		return 0
+	}
+}
+
+func clampWeight(weight int) uint64 {
+	switch {
+	case weight <= 0:
+		return 1
+	case weight > MaxNodeWeight:
+		return MaxNodeWeight
+	default:
+		return uint64(weight)
+	}
 }
 
 // Priority is the payload accepted by a proxy's node/set-priority method.

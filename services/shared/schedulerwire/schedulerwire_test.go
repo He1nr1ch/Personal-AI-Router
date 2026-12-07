@@ -57,3 +57,37 @@ func TestPriorityCopies_DoNotShareBackingSlices(t *testing.T) {
 	assert.Equal(t, "a", clone.Nodes[0], "clone changed through an aliased slice")
 	assert.Equal(t, 2, clone.Ranks[0].Pending, "clone changed through an aliased slice")
 }
+
+func TestCompareCost_OrdersNodesByEstimatedTimeToFinish(t *testing.T) {
+	cases := []struct {
+		name            string
+		loadA           uint64
+		weightA         int
+		loadB           uint64
+		weightB         int
+		want            int
+		wantExplanation string
+	}{
+		{"unweighted lower load is cheaper", 1, 0, 2, 0, -1, "2 < 3"},
+		{"unweighted higher load is dearer", 4, 0, 2, 0, 1, "5 > 3"},
+		{"unweighted equal loads tie", 2, 0, 2, 0, 0, "3 == 3"},
+		{"idle fast node beats idle slow node", 0, 176, 0, 41, -1, "1/176 < 1/41"},
+		{"loaded fast node still beats idle slow node", 2, 176, 0, 41, -1, "3/176 < 1/41"},
+		{"overloaded fast node loses to idle slow node", 4, 176, 0, 41, 1, "5/176 > 1/41"},
+		{"proportional load and weight tie", 1, 100, 0, 50, 0, "2/100 == 1/50"},
+		{"negative weight counts as one", 0, -5, 0, 1, 0, "1/1 == 1/1"},
+		{"weight above the maximum is clamped", 0, MaxNodeWeight * 4, 0, MaxNodeWeight, 0, "clamped to equal"},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			got := CompareCost(test.loadA, test.weightA, test.loadB, test.weightB)
+			assert.Equal(t, test.want, got, test.wantExplanation)
+		})
+	}
+}
+
+func TestNodeRank_OmitsUnsetWeightFromEncoding(t *testing.T) {
+	encoded, err := json.Marshal(NodeRank{ID: "a"})
+	require.NoError(t, err, "marshal unweighted rank")
+	assert.NotContains(t, string(encoded), `"weight"`, "an unweighted rank must encode exactly as before")
+}

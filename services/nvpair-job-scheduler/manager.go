@@ -40,13 +40,22 @@ type Manager struct {
 
 	// mu guards all in-memory state below: the recompute cadence, the node
 	// universe (set of discovered ids), the workload catalog, GPU telemetry,
-	// and the last-emitted order per engine.
+	// the optional node weights, and the last-emitted order per engine.
 	mu        sync.Mutex
 	interval  time.Duration
 	nodes     map[string]bool
 	catalog   map[wlKey]workload
 	telemetry map[string]gpuTelemetryState
 	emitted   map[string]engineState
+
+	// weightsPath is the optional node weights file; empty disables it.
+	// weights is its last good content, keyed by hostUuid, and weightsStamp the
+	// file version that content came from. lastBusy is when each node last had
+	// pending work, used to attribute GPU pressure to that work. See weights.go.
+	weightsPath  string
+	weights      map[string]int
+	weightsStamp weightsStamp
+	lastBusy     map[string]time.Time
 
 	// recomputeMu serializes event, timer, and forced recomputes through their
 	// notifications. An older timer result therefore cannot be emitted after a
@@ -71,8 +80,17 @@ func NewManager(codec *Codec, interval time.Duration) *Manager {
 		catalog:   make(map[wlKey]workload),
 		telemetry: make(map[string]gpuTelemetryState),
 		emitted:   make(map[string]engineState),
+		lastBusy:  make(map[string]time.Time),
 		tickCh:    make(chan struct{}, 1),
 	}
+}
+
+// SetWeightsPath points the scheduler at the optional node weights file. It
+// must be called before Run.
+func (m *Manager) SetWeightsPath(path string) {
+	m.mu.Lock()
+	m.weightsPath = path
+	m.mu.Unlock()
 }
 
 // Run emits the ready notification and drives the read loop until the parent

@@ -378,3 +378,60 @@ func TestReservations_AreSharedAcrossFacades(t *testing.T) {
 	assert.Equal(t, 1, reservationCount(p, first.nodeID), "node")
 	assert.Equal(t, 1, reservationCount(p, second.nodeID), "node")
 }
+
+// With node weights the proxy minimizes the estimated time to finish,
+// (load + 1) / weight, instead of the bare load. A burst of eight requests
+// against nodes weighted 176, 55 and 41 therefore lands six on the fast node
+// and one on each slow node: a seventh on the fast node (7/176) would finish
+// later than a second on the middle one (2/55) only after that point.
+func TestReserveCandidate_SpreadsBurstByNodeWeight(t *testing.T) {
+	p := prProxy(t)
+	applySnapshot(p, schedulerwire.Priority{
+		Nodes: []string{"fast", "mid", "slow"},
+		Ranks: []schedulerwire.NodeRank{
+			{ID: "fast", Weight: 176, Rank: 0},
+			{ID: "mid", Weight: 55, Rank: 1},
+			{ID: "slow", Weight: 41, Rank: 2},
+		},
+	})
+	candidates := reservationCandidates("fast", "mid", "slow")
+
+	counts := make(map[string]int)
+	for range 8 {
+		counts[reservedID(p, candidates)]++
+	}
+
+	assert.Equal(t, map[string]int{"fast": 6, "mid": 1, "slow": 1}, counts)
+}
+
+// The scheduler's pending count and the proxy's own reservations are the same
+// kind of load, so both are divided by the weight.
+func TestReserveCandidate_WeighsSchedulerPendingCountBySpeed(t *testing.T) {
+	p := prProxy(t)
+	applySnapshot(p, schedulerwire.Priority{
+		Nodes: []string{"slow", "fast"},
+		Ranks: []schedulerwire.NodeRank{
+			{ID: "slow", Pending: 0, Weight: 41, Rank: 0},
+			{ID: "fast", Pending: 2, Weight: 176, Rank: 1},
+		},
+	})
+
+	chosen := reservedID(p, reservationCandidates("slow", "fast"))
+
+	assert.Equal(t, "fast", chosen, "a third request on the fast node (3/176) beats a first on the slow one (1/41)")
+}
+
+func TestReserveCandidate_KeepsSchedulerOrderWhenWeightedCostsTie(t *testing.T) {
+	p := prProxy(t)
+	applySnapshot(p, schedulerwire.Priority{
+		Nodes: []string{"b", "a"},
+		Ranks: []schedulerwire.NodeRank{
+			{ID: "b", Weight: 50, Rank: 0},
+			{ID: "a", Weight: 50, Rank: 1},
+		},
+	})
+
+	chosen := reservedID(p, reservationCandidates("a", "b"))
+
+	assert.Equal(t, "b", chosen, "equal costs fall back to the scheduler's order")
+}

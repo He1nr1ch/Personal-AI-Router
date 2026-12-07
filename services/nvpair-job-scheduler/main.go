@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"nvpair-shared/appdir"
 	"nvpair-shared/applog"
 )
 
@@ -65,6 +66,11 @@ func main() {
 
 	codec := NewCodec(transport)
 	mgr := NewManager(codec, *interval)
+	if weightsPath, err := appdir.Path(nodeWeightsFileName); err != nil {
+		slog.Warn("node weights disabled: no configuration directory", "err", err)
+	} else {
+		mgr.SetWeightsPath(weightsPath)
+	}
 
 	if err := mgr.Run(ctx); err != nil && ctx.Err() == nil {
 		log.Fatalf("manager error: %v", err)
